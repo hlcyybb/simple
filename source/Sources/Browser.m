@@ -1145,7 +1145,16 @@ static NSString *LCSVStripMarkdown(NSString *text) {
     // rebuild/reattach it on return instead of losing it, and
     // apply anything that changed while hidden. Batch427: one
     // header build, not two (apply->rebuild already builds it).
-    if (self.dirtyWhileHidden || !self.sections.count) [self applyStoreChanges];
+    // Batch548 (user: 进度条也没了): progress ticks while the
+    // install had jumped to the App page only marked dirty;
+    // on return applyStoreChanges could signature-skip the
+    // rebuild (installed/catalogs unchanged mid-install), so
+    // the row never reconfigured and the progress bar stayed
+    // gone. Busy updater = always rebuild on return.
+    if (LCSVAppUpdater.shared.busy) self.forceStoreUpdate = YES;
+    if (self.dirtyWhileHidden || !self.sections.count ||
+        self.forceStoreUpdate)
+        [self applyStoreChanges];
     else [self buildPageHeader];
 }
 - (void)becameActive:(NSNotification *)note {
@@ -1569,6 +1578,7 @@ static NSString *LCSVStripMarkdown(NSString *text) {
     // flag is synced so buttons do not stay disabled.
     NSString *storeSig = [self lcsv_storeSignature];
     if (!self.forceStoreUpdate && !self.refreshingAddresses &&
+        !LCSVAppUpdater.shared.busy &&
         self.sections.count &&
         [storeSig isEqualToString:self.lastStoreSignature]) {
         self.scanning = LCSVStore.shared.scanningInstalled;
@@ -2528,10 +2538,15 @@ static NSString *LCSVStripMarkdown(NSString *text) {
             reload = YES;   // footer appears/disappears
         }
     }
-    if (!reload && stateChanged && !sourcePage) {
+    if (!reload && (stateChanged || appUpdater.busy) &&
+        !sourcePage) {
         // Button enabled state depends on busy/scanning;
         // only visible rows need it now, offscreen rows are
         // configured with current state when displayed.
+        // Batch548: busy alone also reconfigures -- a rebuild
+        // landing after progress ticks were applied off-page
+        // diffed nothing (installed unchanged, busy already
+        // synced) and the progress bar never came back.
         for (NSIndexPath *path in self.tableView.indexPathsForVisibleRows)
             [changed addObject:path];
         if (self.updateHeaderButton)

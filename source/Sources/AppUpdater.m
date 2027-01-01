@@ -212,7 +212,8 @@ static NSError *PrepareCopy(NSURL *source, LCSVApp *app, LCSVInstalledVersion *t
 // Chunked mode (offsets != nil):
 @property(nonatomic) int64_t totalBytes, totalWritten;
 @property(nonatomic) int fd;
-@property(nonatomic) BOOL closed, rangeIgnored;
+@property(nonatomic) BOOL closed, rangeIgnored, writeFailed;
+@property(nonatomic) int writeErrno;
 @property(nonatomic,strong) NSMutableDictionary<NSNumber *, NSNumber *> *offsets, *expected, *written;
 @property(nonatomic,strong) NSMutableSet<NSNumber *> *slotHeld;
 @property(nonatomic) NSInteger remaining;
@@ -314,7 +315,11 @@ static dispatch_semaphore_t LCSVChunkSlots(void) {
                                        (size_t)(data.length - sent),
                                        (off_t)(offset + written + sent));
                 if (wrote < 0 && errno == EINTR) continue;
-                if (wrote <= 0) { writeFailed = YES; break; }
+                if (wrote <= 0) {
+                    writeFailed = YES;
+                    self.writeErrno = wrote < 0 ? errno : 0;
+                    break;
+                }
                 sent += wrote;
             }
             if (!writeFailed) {
@@ -326,7 +331,10 @@ static dispatch_semaphore_t LCSVChunkSlots(void) {
         }
     }
     if (overflow) [self failWithError:LCSVError(@"下载分片大小不符，请重试。") rangeIgnored:NO];
-    else if (writeFailed) [self failWithError:LCSVError(@"无法保存 IPA。") rangeIgnored:NO];
+    else if (writeFailed) {
+        @synchronized (self) { self.writeFailed = YES; }
+        [self failWithError:LCSVError(@"无法保存 IPA。") rangeIgnored:NO];
+    }
     else [self reportFraction:fraction];
 }
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
@@ -388,9 +396,15 @@ static NSMutableDictionary<NSString *, NSArray *> *LCSVProbeCache(void) {
     return cache;
 }
 // Returns the merged IPA, or nil with *error nil when the
-// caller should fall back to a single connection.
+// caller should fall back to a single connection. Batch547
+// (user: 音多下载合并大小不符/改): a chunked failure with an
+// error also falls back once when *fallback is YES (download
+// shape/server problem); local disk/save failures and timeouts
+// set it NO -- a single connection cannot fix those.
 static NSURL *FetchChunked(NSURL *url, NSURL *temp, NSURL *ipa,
-                           void (^progress)(double), NSError **error) {
+                           void (^progress)(double), NSError **error,
+                           BOOL *fallback) {
+    if (fallback) *fallback = YES;
     int64_t total = 0;
     BOOL rangesOK = NO, probed = NO;
     NSString *cacheKey = url.absoluteString;
@@ -438,6 +452,7 @@ static NSURL *FetchChunked(NSURL *url, NSURL *temp, NSURL *ipa,
     // Small packages: one connection beats probe+chunk overhead.
     if (total <= 8 * 1024 * 1024 || !rangesOK) return nil;
     if (!HasFreeSpace(temp, total)) {
+        if (fallback) *fallback = NO;
         if (error) *error = LCSVError(@"磁盘空间不足，无法下载 IPA。");
         return nil;
     }
@@ -447,12 +462,19 @@ static NSURL *FetchChunked(NSURL *url, NSURL *temp, NSURL *ipa,
     int64_t chunkSize = (total + chunks - 1) / chunks;
 
     // Preallocate the IPA; chunks pwrite into place in parallel.
+    // Batch547: O_RDWR, not O_WRONLY -- the final ZIP-magic
+    // check preads the head back through this fd, and pread on
+    // a write-only fd fails (EBADF), which read as 合并大小不符
+    // after an otherwise complete download.
     int fd = open(ipa.path.fileSystemRepresentation,
-                  O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+                  O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0 || ftruncate(fd, (off_t)total) != 0) {
+        int saveErrno = errno;
         if (fd >= 0) close(fd);
         [NSFileManager.defaultManager removeItemAtURL:ipa error:nil];
-        if (error) *error = LCSVError(@"无法保存 IPA。");
+        if (fallback) *fallback = NO;
+        if (error) *error = LCSVError([NSString stringWithFormat:
+            @"无法保存 IPA（错误 %d）。", saveErrno]);
         return nil;
     }
     LCSVDownloadDelegate *delegate = [LCSVDownloadDelegate new];
@@ -514,6 +536,7 @@ static NSURL *FetchChunked(NSURL *url, NSURL *temp, NSURL *ipa,
     if (timedOut) {
         close(fd);
         [files removeItemAtURL:ipa error:nil];
+        if (fallback) *fallback = NO;
         if (error) *error = LCSVError(@"下载超时，请重试。");
         return nil;
     }
@@ -522,16 +545,47 @@ static NSURL *FetchChunked(NSURL *url, NSURL *temp, NSURL *ipa,
         [files removeItemAtURL:ipa error:nil];
         return nil;   // fall back to single connection
     }
+    // Batch547: final validation split apart -- head read
+    // retries EINTR, close failure and size mismatch report
+    // their own errno/byte counts instead of all collapsing
+    // into 合并大小不符 with no numbers to locate from.
     unsigned char magic[4] = {0, 0, 0, 0};
-    ssize_t magicRead = pread(fd, magic, 4, 0);
-    BOOL complete = !delegate.problem && delegate.totalWritten == total;
-    if (close(fd) != 0) complete = NO;
+    ssize_t magicRead = -1;
+    int magicErrno = 0;
+    do {
+        magicRead = pread(fd, magic, 4, 0);
+        magicErrno = magicRead < 0 ? errno : 0;
+    } while (magicRead < 0 && magicErrno == EINTR);
+    BOOL closeOK = close(fd) == 0;
+    int closeErrno = closeOK ? 0 : errno;
     const unsigned char zip[4] = {'P', 'K', 3, 4};
-    if (!complete || magicRead != 4 || memcmp(magic, zip, 4) != 0) {
+    BOOL magicOK = magicRead == 4 && memcmp(magic, zip, 4) == 0;
+    if (delegate.problem || delegate.totalWritten != total ||
+        !closeOK || !magicOK) {
         [files removeItemAtURL:ipa error:nil];
-        if (error) *error = delegate.problem ?: LCSVError(
-            magicRead == 4 && memcmp(magic, zip, 4) != 0
-                ? @"下载内容不是 IPA，请重试。" : @"下载合并大小不符，请重试。");
+        if (fallback) *fallback = !delegate.writeFailed;
+        if (error) {
+            if (delegate.writeFailed)
+                *error = LCSVError([NSString stringWithFormat:
+                    @"无法保存 IPA（写入错误 %d，已写 %lld/%lld 字节）。",
+                    delegate.writeErrno, delegate.totalWritten, total]);
+            else if (delegate.problem)
+                *error = delegate.problem;
+            else if (!closeOK)
+                *error = LCSVError([NSString stringWithFormat:
+                    @"保存 IPA 失败（关闭错误 %d，已写 %lld/%lld 字节），请重试。",
+                    closeErrno, delegate.totalWritten, total]);
+            else if (delegate.totalWritten != total)
+                *error = LCSVError([NSString stringWithFormat:
+                    @"下载合并大小不符（已写 %lld/%lld 字节），请重试。",
+                    delegate.totalWritten, total]);
+            else if (magicRead != 4)
+                *error = LCSVError([NSString stringWithFormat:
+                    @"读取下载文件头失败（错误 %d，已写 %lld/%lld 字节），请重试。",
+                    magicErrno, delegate.totalWritten, total]);
+            else
+                *error = LCSVError(@"下载内容不是 IPA，请重试。");
+        }
         return nil;
     }
     if (progress) progress(1);
@@ -542,10 +596,36 @@ static NSURL *FetchIPA(NSURL *url, NSURL *temp, void (^progress)(double), NSErro
     if (url.isFileURL) { if (progress) progress(1); return url; }
     NSURL *ipa = [temp URLByAppendingPathComponent:@"download.ipa"];
     NSError *chunkError = nil;
-    NSURL *result = FetchChunked(url, temp, ipa, progress, &chunkError);
+    BOOL fallback = YES;
+    NSURL *result = FetchChunked(url, temp, ipa, progress, &chunkError, &fallback);
     if (result) return result;
-    if (chunkError) { if (error) *error = chunkError; return nil; }
-    return FetchSingle(url, ipa, progress, error);
+    // Batch547: chunked download failed (not local disk/timeout)
+    // -- one single-connection retry instead of handing the
+    // failure straight to the row, where manual retry would
+    // walk the same chunked path again.
+    if (chunkError && !fallback) { if (error) *error = chunkError; return nil; }
+    [NSFileManager.defaultManager removeItemAtURL:ipa error:nil];
+    if (chunkError && progress) progress(0);
+    NSError *singleError = nil;
+    result = FetchSingle(url, ipa, progress, &singleError);
+    if (!result) {
+        if (error) *error = singleError ?: chunkError;
+        return nil;
+    }
+    // Same ZIP-head check the chunked path applies; a fallback
+    // that landed an error page must not reach extraction.
+    int fd = open(ipa.path.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+    unsigned char magic[4] = {0, 0, 0, 0};
+    ssize_t magicRead = fd >= 0 ? pread(fd, magic, 4, 0) : -1;
+    if (fd >= 0) close(fd);
+    const unsigned char zip[4] = {'P', 'K', 3, 4};
+    if (magicRead != 4 || memcmp(magic, zip, 4) != 0) {
+        [NSFileManager.defaultManager removeItemAtURL:ipa error:nil];
+        if (error) *error = chunkError ?: LCSVError(@"下载内容不是 IPA，请重试。");
+        return nil;
+    }
+    if (progress) progress(1);
+    return ipa;
 }
 
 @interface LCSVAppUpdater ()

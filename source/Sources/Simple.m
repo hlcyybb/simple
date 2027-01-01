@@ -4044,12 +4044,26 @@ static void SimpleSyncAppDivider(UICollectionView *grid,
     if ((selectedCat || hasDeleted) && s0Count > 0) {
         NSArray<NSString *> *order = SimpleGridOrderKeys(NO);
         BOOL orderMatches = (NSInteger)order.count == s0Count;
+        // Batch548 (user: 安装跳转App页分类里有些应用不见了/
+        // 要刷新才有/第一次这样刚又正常): right after a host
+        // install the grid count already includes the new app
+        // while LCAppGridOrder (or our 0.25s-throttled copy of
+        // it) does not yet, so the counts disagree for a beat.
+        // Index->key was then nil for every item and the whole
+        // category filtered to hidden; worse, the layout cache
+        // stored that state under the stale order generation
+        // and its signature check short-circuits before ever
+        // re-reading the order, so it stuck until a manual
+        // refresh bumped the generation. A count mismatch is a
+        // transition, not a filter result: show everything,
+        // and do not cache this pass.
+        if (!orderMatches) self.simpleCacheValid = NO;
         NSMutableArray<NSIndexPath *> *match = [NSMutableArray array];
         NSMutableSet<NSIndexPath *> *hide = [NSMutableSet set];
         for (NSInteger item = 0; item < s0Count; item++) {
             NSIndexPath *ip = [NSIndexPath indexPathForItem:item inSection:0];
             NSString *key = orderMatches ? order[item] : nil;
-            BOOL in = !selectedCat ||
+            BOOL in = !selectedCat || !orderMatches ||
                 SimpleKeyInCategory(selectedCat, key, nil);
             if (in && hasDeleted && key.length &&
                 [SimpleDeletedKeys containsObject:key])
@@ -5378,6 +5392,7 @@ static void SimpleSaveWallpaper(UIImage *image, CGFloat dim) {
 - (void)fadeFrame;
 - (void)memoryWarning;
 - (void)tabSelectionChanged:(NSNotification *)note;
+- (void)appListDidChange:(NSNotification *)note;
 @end
 static UIBarButtonItem *SimpleWallpaperItem = nil;
 static UIBarButtonItem *SimpleOverflowItem = nil;
@@ -7593,8 +7608,15 @@ static void SimpleEnsureToolbarItems(void) {
             fixedGroupWithRepresentativeItem:nil
             items:@[SimplePrivacyItem]];
     if (!SimpleOverflowItem) {
+        // Batch550: outline gear at light weight — the
+        // filled variant read as a solid blob in the
+        // glass circle; the outline keeps teeth and hub
+        // detail fine.
         SimpleOverflowItem = [[UIBarButtonItem alloc]
-            initWithImage:[UIImage systemImageNamed:@"ellipsis"]
+            initWithImage:[UIImage systemImageNamed:@"gearshape"
+                withConfiguration:[UIImageSymbolConfiguration
+                    configurationWithWeight:
+                        UIImageSymbolWeightLight]]
             menu:nil];
         SimpleOverflowItem.accessibilityLabel = @"更多";
         SimpleOverflowMenuSignature = nil;
@@ -9904,6 +9926,36 @@ static void SimpleApplySourcePage(UIWindow *window,
     // frame that the idle check might skip.
     SimpleRefreshTopFade();
 }
+// Batch548: the host posts LCUIAppListDidChangeNotification
+// on every install/uninstall; the store side already
+// listened (batch427) but the app grid never did, so after
+// an install jumped to the App page the category filter
+// kept the pre-install order/model caches and apps stayed
+// missing until a manual refresh. Debounce one beat (the
+// host writes LCAppGridOrder and its model list around the
+// same moment), then drop both caches and reload the grid
+// once so index->key mapping is rebuilt from fresh data.
+- (void)appListDidChange:(NSNotification *)note {
+    if (SimpleIsGuestNow()) return;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self
+        selector:@selector(applyAppListChange) object:nil];
+    [self performSelector:@selector(applyAppListChange)
+               withObject:nil afterDelay:0.35];
+}
+- (void)applyAppListChange {
+    if (SimpleIsGuestNow()) return;
+    SimpleGridOrderGeneration++;
+    SimpleGridOrderCacheInvalidate();
+    SimpleInvalidateModelCache();
+    UIWindow *window = SimpleHostWindow();
+    if (!window || SimpleGuestSceneVisible(window) ||
+        SimpleEditingNow())
+        return;
+    UICollectionView *grid = SimpleFindAppCollection(window);
+    if (!grid) return;
+    [grid.collectionViewLayout invalidateLayout];
+    [grid reloadData];
+}
 - (void)tabSelectionChanged:(NSNotification *)note {
     if (!NSThread.isMainThread || SimpleIsGuestNow()) return;
     UIWindow *window = SimpleHostWindow();
@@ -9936,6 +9988,22 @@ static void SimpleApplySourcePage(UIWindow *window,
         if (!CGRectIsEmpty(SimpleLastNavRect))
             SimpleApplyTopFade(window, SimpleLastNavRect, YES, self);
         [self applyPrivacyState];
+        // Batch548: landing on the App page (install jumps
+        // here) with a category selected -- if the filtered
+        // order no longer lines up with the grid count, the
+        // index->key map is stale; schedule the same cache
+        // drop + reload the install notification uses.
+        if (SimpleSelectedCategory()) {
+            UICollectionView *grid =
+                SimpleFindAppCollection(window);
+            NSInteger s0 = grid && grid.numberOfSections > 0
+                ? [grid numberOfItemsInSection:0] : 0;
+            NSArray<NSString *> *filtered =
+                s0 > 0 ? SimpleFilteredGridOrderKeys(NO) : nil;
+            if (s0 > 0 && filtered &&
+                (NSInteger)filtered.count != s0)
+                [self appListDidChange:nil];
+        }
     } else {
         SimpleClearTopFade(); // mask resident, link paused
     }
@@ -10392,6 +10460,13 @@ static void SimpleInstallPrivacyNav(void) {
             SimplePrivacyTarget.shared
             selector:@selector(tabSelectionChanged:)
             name:@"LCUITabSelectionDidChangeNotification"
+            object:nil];
+        // Batch548: install/uninstall -> category grid
+        // caches + reload (see appListDidChange:).
+        [NSNotificationCenter.defaultCenter addObserver:
+            SimplePrivacyTarget.shared
+            selector:@selector(appListDidChange:)
+            name:@"LCUIAppListDidChangeNotification"
             object:nil];
         // Batch481: return-from-system black screen.
         [NSNotificationCenter.defaultCenter addObserver:
