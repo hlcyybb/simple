@@ -871,6 +871,82 @@ static UIView *SimpleFindDockView(UIWindow *window) {
     }
     return nil;
 }
+// Batch542 (user: 外移50%,出一半留一半/改): the host
+// hide-to-side offset is dockWidth*2/3 (50pt when unset),
+// leaving only ~1/3 of the dock on screen. That offset
+// lives in Swift-private frame math (isDockHidden is not
+// @objc), so correct at the surface: a dock frame pushed
+// partly off either edge is the hidden target, and its x
+// is clamped to half the dock width out before the frame
+// is applied, so the host's own 0.3s spring animates
+// straight to half-out. On-screen frames (shown, drag
+// snap-back, position change) pass through untouched;
+// drag itself is a SwiftUI offset, never a frame write.
+static IMP SimpleOrigDockSetFrame = NULL;
+static void SimpleDockSetFrame(id self, SEL _cmd, CGRect frame) {
+    UIView *dock = (UIView *)self;
+    BOOL isDock = dock == SimpleDockView;
+    if (!isDock && !SimpleDockView &&
+        [dock.superview isKindOfClass:UIWindow.class] &&
+        SimpleClassNameContains(dock.class, @"Hosting") &&
+        frame.size.width >= 40 && frame.size.width <= 130 &&
+        frame.size.height >= 56 &&
+        (frame.origin.x < 0 ||
+         CGRectGetMaxX(frame) >
+             dock.superview.bounds.size.width))
+        isDock = YES; // dock view recreated; re-adopt
+    if (isDock) {
+        SimpleDockView = dock;
+        UIWindow *window = dock.window ?:
+            (UIWindow *)dock.superview;
+        CGFloat screenWidth = window.bounds.size.width;
+        CGFloat width = frame.size.width;
+        if (screenWidth > 0 && width >= 40 && width <= 130) {
+            if (frame.origin.x < 0)
+                frame.origin.x = -width / 2;
+            else if (CGRectGetMaxX(frame) > screenWidth)
+                frame.origin.x = screenWidth - width / 2;
+        }
+    }
+    ((void (*)(id, SEL, CGRect))SimpleOrigDockSetFrame)(
+        self, _cmd, frame);
+}
+static void SimpleInstallDockFrameHook(UIView *dock) {
+    static BOOL done = NO;
+    if (done || !dock) return;
+    Class dockClass = dock.class;
+    Method superMethod = class_getInstanceMethod(
+        UIView.class, @selector(setFrame:));
+    if (!superMethod) return;
+    unsigned count = 0;
+    Method *methods = class_copyMethodList(dockClass, &count);
+    Method own = NULL;
+    for (unsigned i = 0; i < count; i++)
+        if (method_getName(methods[i]) == @selector(setFrame:)) {
+            own = methods[i]; break;
+        }
+    free(methods);
+    if (own) {
+        SimpleOrigDockSetFrame = method_setImplementation(
+            own, (IMP)SimpleDockSetFrame);
+    } else if (class_addMethod(dockClass, @selector(setFrame:),
+            (IMP)SimpleDockSetFrame,
+            method_getTypeEncoding(superMethod))) {
+        // Override on the dock hosting class only; UIView's
+        // own setFrame: is never replaced. Other instances
+        // of the class fail the identity check above.
+        SimpleOrigDockSetFrame =
+            method_getImplementation(superMethod);
+    }
+    done = SimpleOrigDockSetFrame != NULL;
+    // Already hidden when the hook lands (plugin reload):
+    // re-apply the frame so it clamps to half-out now.
+    if (done && dock.window &&
+        (dock.frame.origin.x < 0 ||
+         CGRectGetMaxX(dock.frame) >
+             dock.window.bounds.size.width))
+        dock.frame = dock.frame;
+}
 static BOOL SimpleDockGuestCovering(UIWindow *window) {
     if (SimpleCoverGuestVisible(window, 0.9)) return YES;
     // A background/minimized guest leaves a strip visible
@@ -903,6 +979,7 @@ static void SimpleApplyDockVisibility(UIWindow *window) {
         SimpleDockGuestCovering(window);
     UIView *dock = SimpleFindDockView(window);
     if (!dock) return;
+    SimpleInstallDockFrameHook(dock); // batch542
     if (!show) {
         if (!dock.hidden) dock.hidden = YES;
         if (dock.userInteractionEnabled)
@@ -1067,7 +1144,8 @@ static BOOL SimpleGuestBottomWindowBar(
 
 // Bottom bar, host original except two changes: the
 // three-button pill centred (below) and the strip's
-// 26pt upward corners (SimpleApplyGuestStripCorner).
+// 32pt upward corners (SimpleApplyGuestStripCorner;
+// batch537 user picked 32 from 26-35 compare).
 // Scene bottom stays host -44 (strip low, 44); only
 // the bar height lifts +14 so the pill protrudes
 // (batch524, in SimpleArrangeGuestWindowBar).
@@ -1238,6 +1316,29 @@ static void SimpleGuestScheduleCentreSettle(UINavigationBar *bar) {
         NSNumber *current = objc_getAssociatedObject(bar,
             @selector(simpleGuestCentreGeneration));
         if (current.integerValue != next) return;
+        // Batch540/541: centre settle is another delayed
+        // arrange writer; inside a bar toggle's
+        // transition window it must not re-arrange
+        // geometry. Defer past the window instead of
+        // dropping, so centring still converges.
+        NSNumber *until = objc_getAssociatedObject(bar,
+            @selector(simpleGuestBarTransitionUntil));
+        NSTimeInterval remain = until
+            ? until.doubleValue -
+                  [NSDate timeIntervalSinceReferenceDate]
+            : 0;
+        if (remain > 0) {
+            __weak UINavigationBar *weakBar2 = bar;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)((remain + 0.05) * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                    UINavigationBar *strongBar = weakBar2;
+                    if (strongBar)
+                        SimpleGuestScheduleCentreSettle(
+                            strongBar);
+                });
+            return;
+        }
         if (fabs(bar.bounds.size.width -
                  bar.window.bounds.size.width) >= 1)
             return;
@@ -1328,16 +1429,16 @@ static void SimpleGuestScheduleCentreSettle(UINavigationBar *bar) {
 // raises only the pill, not the group):
 // 1. appSceneVC.view (the host container constrained
 //    top-to-stack-top / bottom-to-stack-bottom-44)
-//    gets cornerRadius 26, maskedCorners bottom two
+//    gets cornerRadius 32, maskedCorners bottom two
 //    only, masksToBounds on -- the same container
 //    clipping the host fork uses for window corners.
 //    Gated on the presenter existing, because
 //    setUpAppPresenter reads this view's radius into
 //    the scene config for all four corners; writing
-//    26 before setup would round the top too.
+//    32 before setup would round the top too.
 // 2. The scene's own cornerRadiusConfiguration
 //    (host mechanism in setUpAppPresenter) gets
-//    bottom-left/bottom-right 26, top corners 0, so
+//    bottom-left/bottom-right 32, top corners 0, so
 //    the remote guest surface itself rounds down at
 //    the strip's top edge and the stack's
 //    systemBackground shows through: the white strip
@@ -1364,9 +1465,19 @@ static void SimpleApplyGuestStripCorner(
         fullWidth = container.bounds.size.width >=
             container.window.bounds.size.width - 1;
     CGFloat radius = (bottomBar && !bar.hidden &&
-                      presenter && fullWidth) ? 26 : 0;
+                      presenter && fullWidth) ? 32 : 0;
     if (container) {
         CALayer *layer = container.layer;
+        // Batch539 (user: 还是一样,先平再显示/一直闪/修):
+        // cornerRadius is animatable. Written inside the
+        // host's 0.3s block (or with implicit actions after
+        // it) the radius itself interpolates 32<->0 while
+        // the strip slides, so the corner visibly flattens
+        // before the strip leaves and rounds only after it
+        // arrives. The strip's motion is the host's frame
+        // animation; the radius must snap, never animate.
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
         if (fabs(layer.cornerRadius - radius) > 0.5)
             layer.cornerRadius = radius;
         CACornerMask corners = radius > 0
@@ -1382,6 +1493,7 @@ static void SimpleApplyGuestStripCorner(
             layer.cornerCurve = kCACornerCurveContinuous;
         if (layer.masksToBounds != (radius > 0))
             layer.masksToBounds = radius > 0;
+        [CATransaction commit];
     }
     if (!presenter) {
         // Presenter not up yet: clear the stamp so the
@@ -1655,6 +1767,103 @@ static void SimpleArrangeGuestWindowBar(UINavigationBar *bar,
                                         BOOL fromLayout) {
     static BOOL arranging = NO;
     if (!bar || arranging) return;
+    // Batch538 (user: 圆角处先平再下移消失/还有闪/修):
+    // during the host's 0.3s bar hide/show animation the
+    // updateVerticalConstraints hook owns the geometry
+    // (corner held / written at the right end, spacing
+    // and height animated in parallel). Arrange must not
+    // run mid-animation: its signature mismatch on the
+    // hidden flip used to clear corner/spacing/lift on
+    // the first frame while the strip was still sliding,
+    // so the corner flattened before the strip left and
+    // the stack jumped a frame. The hook re-pins once
+    // the animation settles; nothing is recorded here,
+    // so that settle arrange still runs in full.
+    // Batch539 (user: 还是一样/一直闪/修): 538 armed
+    // this guard only after the host method returned,
+    // but the host flips hidden and calls layoutIfNeeded
+    // inside its own animation block, so this arrange
+    // ran (from the bar's layoutSubviews) and cleared
+    // the corner before the guard existed -- device
+    // video unchanged. The hook now arms the guard
+    // before calling the host. One write still belongs
+    // inside that first layout: the spacing/height
+    // targets, so the stack total the host animates is
+    // already consistent (collapse spacing -13.5->0 with
+    // bar height 0, expand 0->-13.5 with height 44->57.5)
+    // instead of a parallel animation fighting it.
+    // Applied once per transition, only fromLayout
+    // (i.e. inside the host's animation block); a tick
+    // pin mid-animation must not flush model frames.
+    // The corner is never cleared here: collapse holds
+    // 32 until the settle pin, expand writes 32 now
+    // (snapped, see SimpleApplyGuestStripCorner).
+    NSNumber *transitionUntil = objc_getAssociatedObject(
+        bar, @selector(simpleGuestBarTransitionUntil));
+    if (transitionUntil &&
+        transitionUntil.doubleValue >
+            [NSDate timeIntervalSinceReferenceDate]) {
+        if (!fromLayout) return;
+        // Only while the host method itself is on the
+        // stack (its animation block is executing): a
+        // later layout pass inside the 0.32s window is
+        // outside that block, and flushing model frames
+        // there would jump the strip to its final frame.
+        if (!objc_getAssociatedObject(
+                bar, @selector(simpleGuestBarTransitionInHost)))
+            return;
+        NSNumber *generation = objc_getAssociatedObject(
+            bar, @selector(simpleGuestBarTransitionGeneration));
+        NSNumber *applied = objc_getAssociatedObject(
+            bar, @selector(simpleGuestBarTransitionApplied));
+        if (applied &&
+            applied.unsignedIntegerValue ==
+                generation.unsignedIntegerValue)
+            return;
+        UINavigationItem *item = bar.topItem;
+        NSArray<UIBarButtonItem *> *buttons = item
+            ? SimpleGuestWindowButtons(item) : @[];
+        if (buttons.count != 3 ||
+            !SimpleGuestBottomWindowBar(item, buttons) ||
+            !bar.window ||
+            ![bar.superview isKindOfClass:UIStackView.class])
+            return;
+        objc_setAssociatedObject(bar,
+            @selector(simpleGuestBarTransitionApplied),
+            generation ?: @0,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        UIStackView *stack = (UIStackView *)bar.superview;
+        NSUInteger index =
+            [stack.arrangedSubviews indexOfObject:bar];
+        if (index == NSNotFound || index == 0) return;
+        UIView *before = stack.arrangedSubviews[index - 1];
+        CGFloat lift = MIN(13.5, bar.window.safeAreaInsets.bottom);
+        CGFloat wantSpacing = bar.hidden ? 0 : -lift;
+        if (fabs([stack customSpacingAfterView:before] -
+                 wantSpacing) > 0.01)
+            [stack setCustomSpacing:wantSpacing
+                          afterView:before];
+        if (!bar.hidden) {
+            for (NSLayoutConstraint *constraint in bar.constraints) {
+                if (constraint.firstItem != bar ||
+                    constraint.secondItem ||
+                    constraint.firstAttribute !=
+                        NSLayoutAttributeHeight ||
+                    constraint.constant < 40 ||
+                    constraint.constant > 80)
+                    continue;
+                CGFloat want = 44 + lift;
+                if (fabs(constraint.constant - want) > 0.01)
+                    constraint.constant = want;
+            }
+            SimpleApplyGuestStripCorner(bar, YES);
+        }
+        // Still inside the host's animation block: flush
+        // now so these frame changes join its 0.3s
+        // animation instead of landing a frame later.
+        [stack layoutIfNeeded];
+        return;
+    }
     UINavigationItem *item = bar.topItem;
     if (!item) return;
     // Perf: this runs from the bar's layoutSubviews. When
@@ -1778,14 +1987,15 @@ static void SimpleArrangeGuestWindowBar(UINavigationBar *bar,
         if (item.leftBarButtonItems.count)
             item.leftBarButtonItems = nil;
     }
-    // Batch524 (user: 整组放低,胶囊上移,距手势条1pt):
-    // the group/strip stays low -- guest container bottom
-    // stays host -44, white strip 44, corners 26 at its
-    // top edge -- and only the bar's own height grows
-    // 44 -> 58, so the pill (44 tall, bottom-anchored in
-    // the Editor bar) rises 14pt and protrudes above the
-    // strip, its bottom 14pt from the screen bottom =
-    // 1pt above the home indicator (top edge 13pt).
+    // Batch524/543 (user: 整组放低,胶囊上移,距手势条
+    // 1pt -> 0.5pt): the group/strip stays low -- guest
+    // container bottom stays host -44, white strip 44,
+    // corners 32 at its top edge -- and only the bar's
+    // own height grows 44 -> 57.5, so the pill (44 tall,
+    // bottom-anchored in the Editor bar) rises 13.5pt
+    // and protrudes above the strip, its bottom 13.5pt
+    // from the screen bottom = 0.5pt above the home
+    // indicator (top edge 13pt).
     // This is the fig.1 geometry; batch518 wrongly also
     // moved the guest to -58 (whole group raised) and
     // batch519 dropped the lift (pill pressed the home
@@ -1805,26 +2015,57 @@ static void SimpleArrangeGuestWindowBar(UINavigationBar *bar,
     // 0.35s after the last change, when it is stable.
     // Top bar / hidden bar still restore host 44 and
     // radius 0 immediately (no freeze off the bottom
-    // bar). Steady-state values are unchanged: lift 14,
-    // height 58, spacing -14, corners 26.
+    // bar). Steady-state values: lift 13.5, height 57.5,
+    // spacing -13.5, corners 32 (batch543).
     BOOL geometryStable = YES;
     if (bottomBar && !bar.hidden && bar.window) {
         NSValue *storedVC = objc_getAssociatedObject(
             bar, @selector(simpleGuestSceneVC));
         id sceneVC = storedVC.nonretainedObjectValue;
-        CGFloat containerWidth =
+        CGSize containerSize =
             [sceneVC isKindOfClass:UIViewController.class] &&
             ((UIViewController *)sceneVC).isViewLoaded
-            ? ((UIViewController *)sceneVC).view.bounds.size.width
-            : 0;
+            ? ((UIViewController *)sceneVC).view.bounds.size
+            : CGSizeZero;
+        // Batch540 (user: 闪五六次/修): bar height and
+        // container height must NOT be in this signature.
+        // 538 added them so vertical animations engaged
+        // the freeze, but both are outputs of our own
+        // spacing/height writes and of every bar toggle,
+        // so each toggle self-triggered the freeze and
+        // armed a delayed re-arrange 0.35s after the
+        // 0.32s settle -- the ~0.70s strip jump/flatten
+        // in the device video, once per toggle. Vertical
+        // bar animation is owned by the transition guard
+        // above; return-to-host expansion still changes
+        // window size / safe area / container width here.
         NSString *geometry = [NSString stringWithFormat:
             @"%.1fx%.1f|%.1f|%.1f|%.1f",
             bar.window.bounds.size.width,
             bar.window.bounds.size.height,
             bar.window.safeAreaInsets.bottom,
-            bar.bounds.size.width, containerWidth];
+            bar.bounds.size.width,
+            containerSize.width];
         NSString *lastGeometry = objc_getAssociatedObject(
             bar, @selector(simpleGuestGeometrySignature));
+        // Batch539: the bar-transition settle pin is by
+        // construction after the animation, so its final
+        // geometry is stable even though it differs from
+        // the pre-transition signature; freezing it again
+        // only delayed the final corner/spacing write by
+        // another 0.35s, where it could land inside the
+        // next toggle.
+        BOOL forceOnce = objc_getAssociatedObject(
+            bar, @selector(simpleGuestGeometryForceOnce)) != nil;
+        if (forceOnce) {
+            objc_setAssociatedObject(bar,
+                @selector(simpleGuestGeometryForceOnce), nil,
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(bar,
+                @selector(simpleGuestGeometrySignature),
+                geometry, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            lastGeometry = geometry;
+        }
         if (![geometry isEqualToString:lastGeometry]) {
             geometryStable = NO;
             objc_setAssociatedObject(bar,
@@ -1847,6 +2088,17 @@ static void SimpleArrangeGuestWindowBar(UINavigationBar *bar,
                         @selector(simpleGuestGeometryGeneration));
                     if (current.unsignedIntegerValue != next)
                         return; // a newer change re-armed it
+                    // Batch540/541: a bar toggle owns
+                    // geometry until its settle; this
+                    // delayed writer must not land inside
+                    // that window. The settle pin writes
+                    // final state.
+                    NSNumber *until = objc_getAssociatedObject(
+                        strongBar,
+                        @selector(simpleGuestBarTransitionUntil));
+                    if (until && until.doubleValue >
+                            [NSDate timeIntervalSinceReferenceDate])
+                        return;
                     SimpleArrangeGuestWindowBar(strongBar, NO);
                 });
         }
@@ -1857,10 +2109,10 @@ static void SimpleArrangeGuestWindowBar(UINavigationBar *bar,
     }
     SimpleApplyGuestStripCorner(bar, bottomBar);
     CGFloat lift = (bottomBar && !bar.hidden && bar.window)
-        ? MIN(14, bar.window.safeAreaInsets.bottom) : 0;
+        ? MIN(13.5, bar.window.safeAreaInsets.bottom) : 0;
     // Batch525 (user: 闪修): batch524 grew the bar 44->58
     // inside the host's vertical stack with nothing
-    // giving the 14pt back, so the stack solver kept
+    // giving the lift back, so the stack solver kept
     // breaking/restoring the height and the whole strip
     // jumped 44<->58 (video: bottom band breathing).
     // Give it back as negative custom spacing before the
@@ -1876,7 +2128,7 @@ static void SimpleArrangeGuestWindowBar(UINavigationBar *bar,
             UIView *before = stack.arrangedSubviews[index - 1];
             CGFloat wantSpacing = -lift;
             if (fabs([stack customSpacingAfterView:before] -
-                     wantSpacing) > 0.5)
+                     wantSpacing) > 0.01)
                 [stack setCustomSpacing:wantSpacing
                               afterView:before];
         }
@@ -1889,7 +2141,7 @@ static void SimpleArrangeGuestWindowBar(UINavigationBar *bar,
             constraint.constant > 80)
             continue;
         CGFloat want = 44 + lift;
-        if (fabs(constraint.constant - want) > 0.5)
+        if (fabs(constraint.constant - want) > 0.01)
             constraint.constant = want;
     }
     SimpleRecordArrangeSignature(bar, item);
@@ -2070,15 +2322,213 @@ static void SimpleGuestSetTitle(id self, SEL _cmd, id title) {
 // animation, and the 0.5s tick could re-darken the window
 // mid-animation. Pin before those animations start.
 static IMP SimpleGuestOrigUpdateVertical = NULL;
+static UINavigationBar *SimpleGuestBarOf(id guest) {
+    if (![guest respondsToSelector:@selector(navigationBar)])
+        return nil;
+    UIView *bar = ((id (*)(id, SEL))objc_msgSend)(guest,
+        @selector(navigationBar));
+    return [bar isKindOfClass:UINavigationBar.class]
+        ? (UINavigationBar *)bar : nil;
+}
 static void SimpleGuestUpdateVertical(id self, SEL _cmd) {
-    SimplePinGuestStyle(self);
     SimpleCoverGuest = self;
-    ((void (*)(id, SEL))SimpleGuestOrigUpdateVertical)(self, _cmd);
-    // The host just rebuilt its 44/-44 constraints
-    // and bar hidden state inside its animation
-    // block; re-pin in the same frame so the strip
-    // corners follow the bar's new state.
+    UINavigationBar *bar = SimpleGuestBarOf(self);
+    BOOL wasHidden = bar ? bar.hidden : NO;
+    // Batch539 (user: 还是一样,先平再显示/一直闪/修):
+    // arm the transition guard BEFORE the host runs.
+    // The host flips hidden and calls layoutIfNeeded
+    // inside its 0.3s animation block; the bar's layout
+    // pass arranges synchronously in there, and 538's
+    // guard, armed only after the host returned, never
+    // saw that first arrange -- it cleared the corner
+    // and spacing on the animation's first frame exactly
+    // as before (device video frame-identical). Whether
+    // this call flips hidden is only known afterwards:
+    // no flip clears the guard and re-pins below, a flip
+    // keeps it for the settle pin. The pre-pin arrange
+    // is blocked by the same guard; steady state was
+    // already applied, and the no-flip path re-pins.
+    NSUInteger next = 0;
+    if (bar) {
+        NSNumber *generation = objc_getAssociatedObject(
+            bar, @selector(simpleGuestBarTransitionGeneration));
+        next = generation.unsignedIntegerValue + 1;
+        objc_setAssociatedObject(bar,
+            @selector(simpleGuestBarTransitionGeneration),
+            @(next), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(bar,
+            @selector(simpleGuestBarTransitionUntil),
+            @([NSDate timeIntervalSinceReferenceDate] + 0.32),
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     SimplePinGuestStyle(self);
+    if (bar)
+        objc_setAssociatedObject(bar,
+            @selector(simpleGuestBarTransitionInHost), @YES,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    ((void (*)(id, SEL))SimpleGuestOrigUpdateVertical)(self, _cmd);
+    if (bar)
+        objc_setAssociatedObject(bar,
+            @selector(simpleGuestBarTransitionInHost), nil,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    bar = SimpleGuestBarOf(self) ?: bar;
+    if (!bar || bar.hidden == wasHidden) {
+        if (bar)
+            objc_setAssociatedObject(bar,
+                @selector(simpleGuestBarTransitionUntil), nil,
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        // The host just rebuilt its 44/-44 constraints
+        // inside its animation block; re-pin in the
+        // same frame so the strip corners follow.
+        SimplePinGuestStyle(self);
+        return;
+    }
+    // Batch538 (user: 圆角处先平再下移消失/还有闪/修):
+    // bar hide/show is a 0.3s host animation (hidden
+    // flips on its first frame, bar height 44<->0 and
+    // guest bottom -44<->0 animate). Re-pinning here
+    // used to clear corner/spacing/lift immediately on
+    // collapse -- corner flattened while the strip was
+    // still sliding down, customSpacing (not animatable)
+    // jumped the stack 14pt in one frame, and the
+    // double pin + scene-config write on the animation's
+    // first frame dropped a frame: the flash. Instead:
+    // 1. Freeze arrange for the animation (guard at its
+    //    top); the corner is held at 32 through collapse
+    //    and written at the first frame on expand, and
+    //    cleared only by the settle pin below, once the
+    //    strip has left / arrived.
+    // 2. Spacing (and bar height on expand) targets are
+    //    written by the arrange transition branch inside
+    //    the host's own animation block (batch539), so
+    //    the stack total tracks its constraint animation
+    //    instead of jumping: collapse spacing -13.5->0
+    //    as the bar shrinks (guest ends flush, no lift
+    //    overshoot), expand spacing 0->-13.5 and height
+    //    44->57.5 as it grows (pill rises with strip,
+    //    no pop at the end). The parallel block below is
+    //    only a fallback for a host build whose layout
+    //    never reaches the bar during the flip.
+    // 3. One settle pin 0.32s later writes the final
+    //    steady state (corner 0 / spacing 0 collapsed,
+    //    corner 32 / spacing -13.5 / height 57.5)
+    //    and records the arrange signature. A newer
+    //    toggle supersedes it by generation.
+    BOOL collapsing = bar.hidden;
+    UINavigationItem *item = bar.topItem;
+    NSArray<UIBarButtonItem *> *buttons = item
+        ? SimpleGuestWindowButtons(item) : @[];
+    BOOL bottomBar = buttons.count == 3 &&
+        SimpleGuestBottomWindowBar(item, buttons);
+    NSNumber *applied = objc_getAssociatedObject(
+        bar, @selector(simpleGuestBarTransitionApplied));
+    BOOL appliedInBlock = applied &&
+        applied.unsignedIntegerValue == next;
+    if (bottomBar && !collapsing && !appliedInBlock)
+        SimpleApplyGuestStripCorner(bar, YES);
+    if (bottomBar && !appliedInBlock && bar.window &&
+        [bar.superview isKindOfClass:UIStackView.class]) {
+        UIStackView *stack = (UIStackView *)bar.superview;
+        NSUInteger index =
+            [stack.arrangedSubviews indexOfObject:bar];
+        if (index != NSNotFound && index > 0) {
+            UIView *before = stack.arrangedSubviews[index - 1];
+            CGFloat lift = MIN(13.5,
+                bar.window.safeAreaInsets.bottom);
+            CGFloat wantSpacing = collapsing ? 0 : -lift;
+            __weak UINavigationBar *weakBar = bar;
+            __weak UIStackView *weakStack = stack;
+            __weak UIView *weakBefore = before;
+            [UIView animateWithDuration:0.3 delay:0
+                options:UIViewAnimationOptionCurveEaseInOut |
+                    UIViewAnimationOptionBeginFromCurrentState
+                animations:^{
+                    UINavigationBar *strongBar = weakBar;
+                    UIStackView *strongStack = weakStack;
+                    UIView *strongBefore = weakBefore;
+                    if (!strongBar || !strongStack ||
+                        !strongBefore)
+                        return;
+                    if (fabs([strongStack
+                            customSpacingAfterView:strongBefore] -
+                            wantSpacing) > 0.01)
+                        [strongStack setCustomSpacing:wantSpacing
+                                            afterView:strongBefore];
+                    if (!collapsing)
+                        for (NSLayoutConstraint *constraint in
+                                strongBar.constraints) {
+                            if (constraint.firstItem != strongBar ||
+                                constraint.secondItem ||
+                                constraint.firstAttribute !=
+                                    NSLayoutAttributeHeight ||
+                                constraint.constant < 40 ||
+                                constraint.constant > 80)
+                                continue;
+                            CGFloat want = 44 + lift;
+                            if (fabs(constraint.constant - want) > 0.01)
+                                constraint.constant = want;
+                        }
+                    [strongStack layoutIfNeeded];
+                } completion:nil];
+        }
+    }
+    __weak id weakGuest = self;
+    __weak UINavigationBar *weakBar = bar;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(0.32 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+            UINavigationBar *strongBar = weakBar;
+            if (!strongBar) return;
+            NSNumber *current = objc_getAssociatedObject(
+                strongBar,
+                @selector(simpleGuestBarTransitionGeneration));
+            if (current.unsignedIntegerValue != next)
+                return; // a newer toggle owns the settle
+            objc_setAssociatedObject(strongBar,
+                @selector(simpleGuestBarTransitionUntil), nil,
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            // Batch540/541 (user: 闪五六次/还是一直上下
+            // 闪): single writer. Cancel every pending
+            // delayed writer and write final state once
+            // here. 540 also locked geometry for 0.45s
+            // and re-pinned on unlock at ~0.78s; that
+            // unlock pin was itself the delayed writer
+            // landing in the ~0.68s jump window, and the
+            // jump's real source was the host scene-frame
+            // disagreement fixed in
+            // SimpleGuestUpdateSettings. Lock and unlock
+            // pin are deleted; presenter arrival is
+            // covered by the setUpAppPresenter hook and
+            // rotation by the bar's own layout arrange.
+            NSNumber *geoGen = objc_getAssociatedObject(
+                strongBar,
+                @selector(simpleGuestGeometryGeneration));
+            objc_setAssociatedObject(strongBar,
+                @selector(simpleGuestGeometryGeneration),
+                @(geoGen.unsignedIntegerValue + 1),
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            NSNumber *centreGen = objc_getAssociatedObject(
+                strongBar,
+                @selector(simpleGuestCentreGeneration));
+            objc_setAssociatedObject(strongBar,
+                @selector(simpleGuestCentreGeneration),
+                @(centreGen.integerValue + 1),
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(strongBar,
+                @selector(simpleGuestSettleScheduled), nil,
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            // Batch539: final geometry is stable by
+            // construction here; do not let the 0.35s
+            // geometry freeze delay this write.
+            objc_setAssociatedObject(strongBar,
+                @selector(simpleGuestGeometryForceOnce), @YES,
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            id guest = weakGuest;
+            if ([guest isKindOfClass:UIViewController.class])
+                SimplePinGuestStyle(guest);
+            else
+                SimpleArrangeGuestWindowBar(strongBar, NO);
+        });
 }
 static IMP SimpleGuestOrigMaximize = NULL;
 static void SimpleGuestMaximize(id self, SEL _cmd) {
@@ -2122,6 +2572,64 @@ static void SimpleGuestWillActivate(id self, SEL _cmd,
         self, _cmd, sceneVC);
     SimplePinGuestStyle(self);
     SimpleCoverGuest = self;
+}
+// Batch541 (user: 还是一直上下闪/定位修): the host has
+// two scene-frame writers that only agree while the bar
+// is its native 44. AppSceneViewController's
+// viewWillLayoutSubviews (0.05s debounce) writes
+// settings.frame = container height (800: stack bottom
+// -44); the decorated VC's didUpdateFromSettings writes
+// view height - navigationBar height. Our 57.5pt bar
+// (batch524 pill lift) makes the second writer produce
+// 786, so any scene-settings diff ~0.68s after expand
+// (device video frames 60-61/124/183-184: strip top
+// 1475->1449px = 14pt up, corners flat because the
+// surface bottom sits 14pt above the container clip,
+// pill unmoved) shrank the guest surface for 1-2
+// frames until the debounced writer restored 800.
+// Fix at the source: wrap the host's own
+// updateSettingsWithBlock: and, only while our lifted
+// bottom bar is up, reconcile a frame that is exactly
+// the lift short back to the container height, so both
+// writers always agree. Top bar / hidden bar /
+// windowed guest keep native 44 and never match.
+static IMP SimpleGuestOrigUpdateSettings = NULL;
+static void SimpleGuestUpdateSettings(id self, SEL _cmd,
+                                      id block) {
+    void (^wrapped)(id) = ^(id settings) {
+        if (block) ((void (^)(id))block)(settings);
+        @try {
+            if (![self isKindOfClass:UIViewController.class] ||
+                !((UIViewController *)self).isViewLoaded)
+                return;
+            id guest = nil;
+            if ([self respondsToSelector:@selector(delegate)])
+                guest = ((id (*)(id, SEL))objc_msgSend)(
+                    self, @selector(delegate));
+            UINavigationBar *bar = guest
+                ? SimpleGuestBarOf(guest) : nil;
+            if (!bar || bar.hidden ||
+                bar.bounds.size.height <= 50)
+                return;
+            CGSize container =
+                ((UIViewController *)self).view.bounds.size;
+            NSValue *value = [settings valueForKey:@"frame"];
+            if (![value isKindOfClass:NSValue.class]) return;
+            CGRect frame = value.CGRectValue;
+            CGFloat shortfall =
+                container.height - frame.size.height;
+            if (fabs(frame.size.width - container.width) < 1 &&
+                shortfall > 1 && shortfall < 20) {
+                frame.size.height = container.height;
+                [settings setValue:
+                    [NSValue valueWithCGRect:frame]
+                    forKey:@"frame"];
+            }
+        } @catch (__unused NSException *exception) {
+        }
+    };
+    ((void (*)(id, SEL, id))SimpleGuestOrigUpdateSettings)(
+        self, _cmd, wrapped);
 }
 static void SimpleInstallGuestStyleHook(void) {
     static BOOL done = NO;
@@ -2221,6 +2729,15 @@ static void SimpleInstallGuestStyleHook(void) {
             SimpleGuestOrigSetUpPresenter =
                 method_setImplementation(setup,
                     (IMP)SimpleGuestSetUpPresenter);
+        // Batch541: scene-frame agreement (see
+        // SimpleGuestUpdateSettings).
+        Method update = sceneClass
+            ? class_getInstanceMethod(sceneClass,
+                @selector(updateSettingsWithBlock:)) : NULL;
+        if (update && !SimpleGuestOrigUpdateSettings)
+            SimpleGuestOrigUpdateSettings =
+                method_setImplementation(update,
+                    (IMP)SimpleGuestUpdateSettings);
     }
     if (!SimpleGuestOrigWillActivate) {
         Method activate = class_getInstanceMethod(decorated,
@@ -2617,6 +3134,11 @@ static BOOL SimpleTwoColumnDisplay(void) {
 }
 static void SimpleSetTwoColumnDisplay(BOOL twoColumn);
 static void SimpleApplyToolbar(UIWindow *window);
+// Batch544: first-frame style application (defined with
+// the app-list lifecycle hooks near the constructor).
+static void SimpleApplyFirstFrameStyle(
+    UIViewController *appList);
+static void SimpleInstallAppListFirstFrameHook(void);
 static NSMutableDictionary<NSString *, NSString *>
     *SimpleCapturedDisplayByKey = nil;
 static NSTimeInterval SimpleGridOrderCheckedAt[2] = {0, 0};
@@ -4155,6 +4677,22 @@ static NSString *SimpleWallpaperPath(void) {
     return [SimpleSupportDir()
         stringByAppendingPathComponent:@"wallpaper.jpg"];
 }
+// Batch544 (user: 冷启动黑闪/改): imageWithContentsOfFile
+// is lazy -- the first frame that showed the wallpaper
+// paid the JPEG decode (or showed blank/gray for one
+// frame while it decoded). Decode synchronously at load
+// time, in the constructor, so the first presented frame
+// already carries the finished bitmap.
+static UIImage *SimpleLoadWallpaperImage(void) {
+    UIImage *image = [UIImage
+        imageWithContentsOfFile:SimpleWallpaperPath()];
+    if (image && [image respondsToSelector:
+            @selector(imageByPreparingForDisplay)]) {
+        UIImage *decoded = [image imageByPreparingForDisplay];
+        if (decoded) image = decoded;
+    }
+    return image;
+}
 static BOOL SimpleWallpaperDark = NO;
 static UIImage *SimpleLuminanceImage = nil;
 static CGFloat SimpleLuminanceDim = -1;
@@ -4548,21 +5086,35 @@ static void SimpleApplyAdaptiveText(UIViewController *appList,
         }
     }
 }
-static void SimpleApplyWallpaper(UIWindow *window) {
+// Batch544: core takes the app-list VC directly so the
+// viewDidLoad hook can insert the wallpaper before the
+// view has a window (cold start first frame); the window
+// wrapper below keeps every existing call site unchanged.
+static void SimpleApplyWallpaperToAppList(
+        UIViewController *appList, UIWindow *window) {
     // Batch481: never leave the host window background
     // unset/black behind the clear apps page -- that is
     // what showed on return from the system before the
     // wallpaper view was reframed.
-    if (![window.backgroundColor
+    if (window && ![window.backgroundColor
             isEqual:UIColor.systemBackgroundColor])
         window.backgroundColor = UIColor.systemBackgroundColor;
-    UIViewController *appList = SimpleFindAppListVC(window.rootViewController);
     if (!appList.isViewLoaded) return;
     if (!SimpleWallpaperLoaded) {
         SimpleWallpaperLoaded = YES;
-        SimpleWallpaperCached = [UIImage imageWithContentsOfFile:SimpleWallpaperPath()];
+        SimpleWallpaperCached = SimpleLoadWallpaperImage();
     }
-    UICollectionView *grid = SimpleFindAppCollection(window);
+    UICollectionView *grid = window
+        ? SimpleFindAppCollection(window) : nil;
+    if (!grid) {
+        NSMutableArray<UIView *> *all = [NSMutableArray array];
+        SimpleCollectViews(appList.view, all);
+        for (UIView *view in all)
+            if ([view isKindOfClass:UICollectionView.class]) {
+                grid = (UICollectionView *)view;
+                break;
+            }
+    }
     if (!SimpleWallpaperCached) {
         [SimpleWallpaperView removeFromSuperview];
         SimpleWallpaperView = nil; SimpleWallpaperDimView = nil;
@@ -4602,6 +5154,12 @@ static void SimpleApplyWallpaper(UIWindow *window) {
     if (grid && ![grid.backgroundColor isEqual:UIColor.clearColor])
         grid.backgroundColor = UIColor.clearColor;
     SimpleApplyAdaptiveText(appList, grid);
+}
+static void SimpleApplyWallpaper(UIWindow *window) {
+    if (!window) return;
+    SimpleApplyWallpaperToAppList(
+        SimpleFindAppListVC(window.rootViewController),
+        window);
 }
 static NSInteger SimpleWallpaperFileState = -1;
 static void SimpleSaveWallpaper(UIImage *image, CGFloat dim) {
@@ -9512,6 +10070,7 @@ static void SimpleApplySourcePage(UIWindow *window,
     lastDim = SimpleWallpaperDim();
     lastCountText = [SimpleAppHeaderCountText copy];
     SimpleInstallGuestStyleHook();
+    SimpleInstallAppListFirstFrameHook(); // batch544 retry
     if (SimpleGuestCoverKnown &&
         !SimpleGuestSceneVisible(SimpleHostWindow()))
         SimpleForceNextFullPass = YES;
@@ -9654,6 +10213,141 @@ static void SimpleApplySourcePage(UIWindow *window,
 }
 @end
 
+// Batch544 (user: 冷启动黑闪/改): cold start presented
+// black -> plain-gray host frame -> styled frame, one
+// frame each. Search/title were source-intercepted in
+// the constructor, but wallpaper, fixed header, toolbar
+// and nav style were only applied by the 0.5s tick /
+// DidBecomeActive pass -- both after the first frame was
+// already on screen. Apply the same style synchronously
+// in the app-list lifecycle (viewDidLoad before it has a
+// window, viewWillAppear before it is visible), so the first
+// presented frame is already the styled one. The tick
+// remains the resident reconciler; nothing here replaces
+// it, and every apply below is the existing idempotent
+// function the tick/tab paths already call.
+static IMP SimpleOrigAppListViewDidLoad = NULL;
+static IMP SimpleOrigAppListWillAppear = NULL;
+static BOOL SimpleApplyingFirstFrame = NO;
+static void SimpleApplyFirstFrameStyle(
+        UIViewController *appList) {
+    if (!appList || SimpleIsGuestNow() ||
+        SimpleApplyingFirstFrame ||
+        !appList.isViewLoaded)
+        return;
+    SimpleApplyingFirstFrame = YES;
+    @try {
+        SimpleAppListVCRef = appList;
+        UIWindow *window = appList.view.window;
+        if (!window) {
+            // viewDidLoad: no window yet, but the grid
+            // already exists -- wallpaper in at index 0
+            // and clear backgrounds now; willAppear
+            // completes the rest with the window present.
+            SimpleApplyWallpaperToAppList(appList, nil);
+        } else {
+            if (![window.backgroundColor
+                    isEqual:UIColor.systemBackgroundColor])
+                window.backgroundColor =
+                    UIColor.systemBackgroundColor;
+            SimpleStripAppHeader(window);
+            SimpleApplyToolbar(window);
+            SimpleApplyWallpaper(window);
+            // Swapped layout before the fade/header pass
+            // (the tick installs it last, so its first
+            // pass positioned no header); layout now so
+            // the header frame exists this frame.
+            SimpleInstallSwappedLayout(window);
+            // Batch545: no layoutIfNeeded here -- forcing
+            // layout inside viewWillAppear re-entered the
+            // host layout pass and hung cold start.
+            UITabBar *tabBar = SimpleFindTabBar(window);
+            SimpleCachedTabBar = tabBar;
+            CGRect navRect = (tabBar && tabBar.superview)
+                ? SimpleNavVisualRect(tabBar) : CGRectZero;
+            if (CGRectIsEmpty(navRect) ||
+                navRect.origin.y < 20 ||
+                navRect.origin.y > 160) {
+                if (!CGRectIsEmpty(SimpleLastNavRect))
+                    navRect = SimpleLastNavRect;
+                else {
+                    CGFloat w = MIN(340,
+                        window.bounds.size.width - 140);
+                    navRect = CGRectMake(
+                        (window.bounds.size.width - w) / 2,
+                        window.safeAreaInsets.top + 4,
+                        w, 48);
+                }
+            }
+            SimpleLastNavRect = navRect;
+            SimpleApplyTopFade(window, navRect, YES,
+                               SimplePrivacyTarget.shared);
+            SimpleApplyNavStyle(tabBar, window, CGRectNull,
+                                nil, YES);
+            objc_setAssociatedObject(appList,
+                @selector(simpleFirstFrameStyled), @YES,
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    } @catch (__unused NSException *exception) {
+    }
+    SimpleApplyingFirstFrame = NO;
+}
+static void SimpleAppListViewDidLoad(id self, SEL _cmd) {
+    ((void (*)(id, SEL))SimpleOrigAppListViewDidLoad)(
+        self, _cmd);
+    SimpleApplyFirstFrameStyle((UIViewController *)self);
+}
+static void SimpleAppListWillAppear(id self, SEL _cmd,
+                                    BOOL animated) {
+    ((void (*)(id, SEL, BOOL))
+        SimpleOrigAppListWillAppear)(self, _cmd, animated);
+    SimpleApplyFirstFrameStyle((UIViewController *)self);
+}
+static IMP SimpleHookAppListMethod(Class cls, SEL sel,
+                                   IMP imp) {
+    unsigned count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    Method own = NULL;
+    for (unsigned i = 0; i < count; i++)
+        if (method_getName(methods[i]) == sel) {
+            own = methods[i];
+            break;
+        }
+    free(methods);
+    if (own)
+        return method_setImplementation(own, imp);
+    // Inherited (viewWillLayoutSubviews): add an override
+    // on the app-list class only, never replace
+    // UIViewController's implementation.
+    Method superMethod = class_getInstanceMethod(
+        UIViewController.class, sel);
+    if (superMethod &&
+        class_addMethod(cls, sel, imp,
+            method_getTypeEncoding(superMethod)))
+        return method_getImplementation(superMethod);
+    return NULL;
+}
+static void SimpleInstallAppListFirstFrameHook(void) {
+    static BOOL done = NO;
+    if (done) return;
+    Class cls = SimpleAppListClass ?:
+        SimpleHostClass(@"LCAppListViewController");
+    if (!cls) return; // retry on next tick
+    SimpleAppListClass = cls;
+    if (!SimpleOrigAppListViewDidLoad)
+        SimpleOrigAppListViewDidLoad =
+            SimpleHookAppListMethod(cls,
+                @selector(viewDidLoad),
+                (IMP)SimpleAppListViewDidLoad);
+    if (!SimpleOrigAppListWillAppear)
+        SimpleOrigAppListWillAppear =
+            SimpleHookAppListMethod(cls,
+                @selector(viewWillAppear:),
+                (IMP)SimpleAppListWillAppear);
+    done = SimpleOrigAppListViewDidLoad != NULL &&
+           SimpleOrigAppListWillAppear != NULL;
+}
+
 static void SimpleInstallPrivacyNav(void) {
     NSUserDefaults *suite = SimpleSharedSuite();
     // Batch496 (user: 已隐藏还是无效): forcing strict
@@ -9671,6 +10365,12 @@ static void SimpleInstallPrivacyNav(void) {
     [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"LCStrictHiding"];
     [NSUserDefaults.standardUserDefaults synchronize];
 
+    // Batch545 (user: 卡主黑屏/进不去/修): 544 ran this
+    // install (and a full tick) synchronously inside the
+    // constructor/dlopen, before the host finished
+    // launching -- cold start hung on black. Back to the
+    // proven 543 async hop; first-frame style comes from
+    // the app-list lifecycle hooks, not this install.
     dispatch_async(dispatch_get_main_queue(), ^{
         static BOOL installed = NO;
         if (installed) return;
@@ -9745,12 +10445,17 @@ static void SimpleFrameworkEntry(void) {
         // first layout pass instead of after a tick.
         SimpleCustomLoad();
         SimpleRefreshModelCache(YES);
+        // Batch544/545: arm the app-list first-frame
+        // hooks in the constructor (hook install only,
+        // no decode/tick here -- 545 hang fix), so the
+        // first presented frame is already styled.
         [LCSVStore commitAtHostStartup];
         [LCSVAppUpdater activateAtHostStartup];
         SimpleInstallSearchLargeTitleBlock();
         SimpleInstallToolbarBlock();
         SimpleInstallCustomAppBlock();
         SimpleInstallEditGateBlock();
+        SimpleInstallAppListFirstFrameHook();
         SimpleInstallPrivacyNav();
     }
 }

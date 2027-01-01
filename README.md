@@ -1,8 +1,8 @@
-# Simple 536
+# Simple 545
 
 1. 源码：`source/`（Sources、build.sh、sign.py）
-2. 插件：`plugin/Simple-536.dylib.b64`（base64，解码为 Simple.dylib）
-3. 包大小：778184 字节
-4. MD5：eecf5ac24099707eae890028a602bdef
-5. SHA-256：1b963b30ed6ba88d7e08cd3d48637b7b44819a6fbbebef51c09bcbc6da5419b3
+2. 插件：`plugin/Simple-545.dylib.b64`（base64，解码为 Simple.dylib）
+3. 包大小：794776 字节
+4. MD5：b2d6f49d28d8a82a3dd867f763aaf55a
+5. SHA-256：beca4502dcc0ecb5e53c9c11045e7b565a0ce17d05efd6de22b341bad7373a79
 6. 状态：编译签名 exit 0，未真机验证。
